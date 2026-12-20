@@ -2,6 +2,7 @@ package reversesshfs
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"html/template"
@@ -13,6 +14,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/lima-vm/sshocker/pkg/ssh"
 	"github.com/lima-vm/sshocker/pkg/util"
@@ -133,9 +135,11 @@ func (rsf *ReverseSSHFS) Start() error {
 	}
 	if runtime.GOOS == "windows" && path.IsAbs(rsf.LocalPath) {
 		logrus.Infof("Accepting %q Unix path, assuming Cygwin/msys2 OpenSSH", rsf.LocalPath)
-		// Convert MSYS2 path to Windows native path
-		rsf.LocalPath = convertMSYS2Path(rsf.LocalPath)
-		logrus.Infof("Converted path for native Windows OpenSSH: %q", rsf.LocalPath)
+		if isNativeSFTPServer(rsf.OpensshSftpServerBinary) {
+			// Convert MSYS2 path to Windows native path
+			rsf.LocalPath = convertMSYS2Path(rsf.LocalPath)
+			logrus.Infof("Converted path for native Windows OpenSSH: %q", rsf.LocalPath)
+		}
 	}
 
 	if !path.IsAbs(rsf.RemotePath) {
@@ -341,4 +345,49 @@ func convertMSYS2Path(localPath string) string {
 		return driveLetter + ":" + remainingPath
 	}
 	return localPath
+}
+
+func isNativeSFTPServer(sftpServerBinary string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, sftpServerBinary)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return false
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return false
+	}
+	if err := cmd.Start(); err != nil {
+		return false
+	}
+	defer func() {
+		stdin.Close()
+		_ = cmd.Wait()
+	}()
+
+	// Send SSH_FXP_INIT (v3) + SSH_FXP_REALPATH (".")
+	if _, err := stdin.Write([]byte{
+		0, 0, 0, 5, 1, 0, 0, 0, 3,
+		0, 0, 0, 10, 16, 0, 0, 0, 1, 0, 0, 0, 1, '.',
+	}); err != nil {
+		return false
+	}
+
+	var buf [1024]byte
+	for {
+		n, err := stdout.Read(buf[:])
+		if err != nil {
+			return false
+		}
+		if bytes.Contains(buf[:n], []byte(":/")) || bytes.Contains(buf[:n], []byte(`:\`)) {
+			return true
+		}
+		// Stop once SSH_FXP_NAME (104 = 'h') has been received without a drive letter
+		if bytes.Contains(buf[:n], []byte{0, 0, 0, 1, 0, 0, 0, 1}) {
+			return false
+		}
+	}
 }
